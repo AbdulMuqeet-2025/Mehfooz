@@ -1,0 +1,14 @@
+{
+  "name": "mehfooz-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test.js",
+    "check": "node --check server.js && node --check supabase/adapter.js && node --check dispatch.js && node --check app.js && node --check dashboard-model.js && node --check test.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0"
+  }
+}
