@@ -17,8 +17,17 @@ function createSupabaseAdapter({ url = process.env.SUPABASE_URL, key = process.e
     if (result.error) throw new Error(`Supabase ${result.error.code || 'request'}: ${result.error.message}`);
     return result.data;
   };
-  const providerRows = async () => check(await supabase.from('providers').select('*').eq('demo_mode', true));
-  const ambulanceRows = async () => check(await supabase.from('ambulances').select('*').eq('is_demo', true));
+  const deriveTrackingStatus = (isDemo, lat, lng, gpsUpdatedAt) => {
+    if (isDemo !== false) return 'DEMO';
+    if (lat == null || lng == null || !gpsUpdatedAt) return 'OFFLINE';
+    const ageMs = Date.now() - Date.parse(gpsUpdatedAt);
+    if (!Number.isFinite(ageMs) || ageMs < 0) return 'LIVE';
+    if (ageMs <= 90000) return 'LIVE';
+    if (ageMs <= 300000) return 'STALE';
+    return 'OFFLINE';
+  };
+  const providerRows = async () => check(await supabase.from('providers').select('*'));
+  const ambulanceRows = async () => check(await supabase.from('ambulances').select('*'));
   const requestRows = async () => check(await supabase.from('emergency_requests').select('*').eq('demo_mode', true));
   const offerRows = async () => check(await supabase.from('dispatch_offers').select('*'));
   const eventRows = async () => check(await supabase.from('dispatch_events').select('*').order('created_at', { ascending: false }));
@@ -37,7 +46,25 @@ function createSupabaseAdapter({ url = process.env.SUPABASE_URL, key = process.e
       if (active) { row.activeOfferId = active.id; row.offeredProvider = active.provider; row.offeredAmbulanceId = active.ambulanceId; }
     }
     return {
-      fleet: ambulances.map(row => ({ id: row.legacy_id, provider: providerById.get(row.provider_id)?.name || 'Unknown demo provider', vehicle: row.vehicle_number, type: row.vehicle_type, location: row.location_label || undefined, capabilities: (row.capabilities || []).join(' + '), lat: row.latitude, lng: row.longitude, status: row.current_status, eta: row.eta_minutes, demo: row.is_demo, updated: row.last_location_update || row.updated_at })),
+      fleet: ambulances.map(row => ({
+        id: row.legacy_id,
+        provider: providerById.get(row.provider_id)?.name || 'Unknown provider',
+        vehicle: row.vehicle_number,
+        type: row.vehicle_type,
+        location: row.location_label || undefined,
+        capabilities: (row.capabilities || []).join(' + '),
+        lat: row.latitude,
+        lng: row.longitude,
+        status: row.current_status,
+        eta: row.eta_minutes,
+        demo: row.is_demo,
+        trackingStatus: deriveTrackingStatus(row.is_demo, row.latitude, row.longitude, row.gps_updated_at),
+        gpsUpdated: row.gps_updated_at || null,
+        accuracy: row.gps_accuracy_m ?? null,
+        heading: row.gps_heading ?? null,
+        speed: row.gps_speed_kmh ?? null,
+        updated: row.last_location_update || row.updated_at,
+      })),
       requests: mappedRequests,
       offers: mappedOffers,
       events: events.map(row => ({ requestId: row.emergency_request_id ? requestById.get(row.emergency_request_id)?.request_code || null : null, status: row.event_message, at: row.created_at })),
@@ -50,7 +77,8 @@ function createSupabaseAdapter({ url = process.env.SUPABASE_URL, key = process.e
     const currentProviders = providers.length ? providers : await providerRows();
     for (const row of currentProviders) providerId.set(row.name, row.id);
     const ambulanceId = new Map();
-    const ambulancePayload = snapshot.fleet.map(row => ({ legacy_id: row.id, provider_id: providerId.get(row.provider), vehicle_number: row.vehicle, vehicle_type: row.type || (row.capabilities.includes('ALS') ? 'Advanced ambulance' : 'General ambulance'), location_label: row.location || null, capabilities: row.capabilities.split(/\s*\+\s*/), latitude: row.lat, longitude: row.lng, current_status: row.status, eta_minutes: row.eta, last_location_update: row.updated || new Date().toISOString(), is_demo: true, updated_at: row.updated || new Date().toISOString() }));
+    const demoFleet = snapshot.fleet.filter(row => row.demo !== false);
+    const ambulancePayload = demoFleet.map(row => ({ legacy_id: row.id, provider_id: providerId.get(row.provider), vehicle_number: row.vehicle, vehicle_type: row.type || (row.capabilities.includes('ALS') ? 'Advanced ambulance' : 'General ambulance'), location_label: row.location || null, capabilities: row.capabilities.split(/\s*\+\s*/), latitude: row.lat, longitude: row.lng, current_status: row.status, eta_minutes: row.eta, last_location_update: row.updated || new Date().toISOString(), is_demo: true, updated_at: row.updated || new Date().toISOString() }));
     if (ambulancePayload.some(row => !row.provider_id)) throw new Error('A demo ambulance references an unknown provider.');
     const storedAmbulances = await check(await supabase.from('ambulances').upsert(ambulancePayload, { onConflict: 'legacy_id' }).select('id,legacy_id'));
     for (const row of storedAmbulances) ambulanceId.set(row.legacy_id, row.id);
@@ -84,12 +112,29 @@ function createSupabaseAdapter({ url = process.env.SUPABASE_URL, key = process.e
     return { connected: true, readWriteVerified: true, providerCount: providers.data.length, checkedAt: read.data.last_checked_at };
   }
 
+  async function updateLocation(ambulanceLegacyId, tokenHash, payload) {
+    const data = await check(await supabase.rpc('mehfooz_update_ambulance_location', {
+      p_token_hash: tokenHash,
+      p_ambulance_legacy_id: ambulanceLegacyId,
+      p_latitude: payload.lat,
+      p_longitude: payload.lng,
+      p_recorded_at: payload.recordedAt || null,
+      p_accuracy_m: payload.accuracy ?? null,
+      p_heading: payload.heading ?? null,
+      p_speed_kmh: payload.speed ?? null,
+    }));
+    if (!data?.ok) {
+      throw Object.assign(new Error(data?.error || 'Location update rejected.'), { status: data?.status || 403 });
+    }
+    return data;
+  }
+
   async function reset(snapshot) {
     await check(await supabase.from('emergency_requests').delete().eq('demo_mode', true));
     return writeSnapshot(snapshot);
   }
 
-  return { loadSnapshot, writeSnapshot, accept, health, reset };
+  return { loadSnapshot, writeSnapshot, accept, updateLocation, health, reset };
 }
 
 module.exports = { createSupabaseAdapter };

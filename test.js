@@ -241,8 +241,8 @@ async function testHttpSocket() {
     const script = await socketCall(port, 'GET', '/app.js');
     assert.equal(script.status, 200);
     assert.match(script.body, /renderProviderSelector/);
-    assert.match(script.body, /<svg viewBox="0 0 44 32"/);
-    assert.match(script.body, /DEMO GPS/);
+    assert.match(script.body, /<svg viewBox="0 0 36 52"/);
+    assert.match(script.body, /DEMO · SIMULATED/);
     assert.match(script.body, /function ambulancePopup/);
     assert.match(script.body, /filterFleet/);
     assert.match(script.body, /id="trackingMap"/);
@@ -373,11 +373,103 @@ async function testStrictSupabaseMode() {
   }
 }
 
+const { createHash } = require('node:crypto');
+function socketCallWithHeaders(port, method, route, payload, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const body = payload === undefined ? null : JSON.stringify(payload);
+    const req = http.request({
+      host: '127.0.0.1', port, method, path: route,
+      headers: {
+        ...headers,
+        ...(body === null ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }),
+      },
+    }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { text += chunk; });
+      res.on('end', () => {
+        let value = text;
+        if ((res.headers['content-type'] || '').includes('application/json') && text) value = JSON.parse(text);
+        resolve({ status: res.statusCode, headers: res.headers, body: value });
+      });
+    });
+    req.setTimeout(3000, () => req.destroy(new Error('Local HTTP request timed out')));
+    req.on('error', reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+async function testLiveGpsLocationUpdates() {
+  const dbFile = path.join(os.tmpdir(), `mehfooz-gps-${process.pid}.json`);
+  const seeded = seed();
+  seeded.fleet.push({
+    id: 'live-1', provider: 'Community Ambulance Service', vehicle: 'LIVE-101',
+    type: 'Advanced ambulance', capabilities: 'ALS + Oxygen', lat: null, lng: null,
+    status: 'EN_ROUTE', eta: 6, location: 'Karachi', demo: false, trackingStatus: 'OFFLINE',
+    gpsUpdated: null, updated: new Date(Date.now() - 60000).toISOString(),
+  });
+  fs.writeFileSync(dbFile, JSON.stringify(seeded, null, 2));
+
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const communityToken = 'community-device-token';
+  const hospitalToken = 'hospital-device-token';
+  const otherUnitToken = 'other-unit-token';
+  const devices = [
+    { tokenHash: sha(communityToken), provider: 'Community Ambulance Service', ambulanceId: 'live-1', active: true },
+    { tokenHash: sha(hospitalToken), provider: 'Hospital Ambulance', ambulanceId: null, active: true },
+    { tokenHash: sha(otherUnitToken), provider: 'Community Ambulance Service', ambulanceId: 'live-2', active: true },
+  ];
+  const gpsServer = http.createServer(createHandler(dbFile, { supabase: false, devices }));
+  try {
+    await new Promise((resolve, reject) => {
+      gpsServer.once('error', reject);
+      gpsServer.listen(0, '127.0.0.1', resolve);
+    });
+    const port = gpsServer.address().port;
+
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', { lat: 24.86, lng: 67.01 })).status, 401);
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', { lat: 24.86, lng: 67.01 }, { Authorization: `Bearer ${hospitalToken}` })).status, 403);
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', { lat: 24.86, lng: 67.01 }, { Authorization: `Bearer ${otherUnitToken}` })).status, 403);
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/amb-1/location', { lat: 24.86, lng: 67.01 }, { Authorization: `Bearer ${communityToken}` })).status, 403);
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', { lat: 95, lng: 67.01 }, { Authorization: `Bearer ${communityToken}` })).status, 400);
+    assert.equal((await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', { lat: null, lng: 67.01 }, { Authorization: `Bearer ${communityToken}` })).status, 400);
+
+    const updated = await socketCallWithHeaders(port, 'POST', '/api/ambulances/live-1/location', {
+      lat: 24.8615, lng: 67.0099, accuracy: 8, heading: 90, speed: 32,
+    }, { Authorization: `Bearer ${communityToken}` });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.trackingStatus, 'LIVE');
+
+    const snapshot = await socketCall(port, 'GET', '/api/data');
+    const liveUnit = snapshot.body.fleet.find(a => a.id === 'live-1');
+    assert.equal(liveUnit.lat, 24.8615);
+    assert.equal(liveUnit.lng, 67.0099);
+    assert.equal(liveUnit.trackingStatus, 'LIVE');
+    assert.equal(liveUnit.demo, false);
+    assert.ok(liveUnit.gpsUpdated);
+
+    // Ensure simulated movement never alters real (demo === false) vehicles.
+    const simDb = {
+      fleet: [{ id: 'live-1', demo: false, status: 'EN_ROUTE', lat: 24.8615, lng: 67.0099, updated: new Date(Date.now() - 60000).toISOString() }],
+      requests: [{ id: 'R1', status: 'EN_ROUTE', assigned: 'live-1', lat: 24.90, lng: 67.05 }],
+    };
+    assert.equal(dispatch.simulateMovement(simDb), 0);
+    assert.equal(simDb.fleet[0].lat, 24.8615);
+
+    console.log('PASS: authenticated live GPS updates, vehicle ownership, coordinate validation, and no fake movement for live units');
+  } finally {
+    await new Promise(resolve => gpsServer.close(resolve));
+    try { fs.unlinkSync(dbFile); } catch {}
+  }
+}
+
 (async () => {
   testLocalEnvironmentLoading();
   await testDispatchLogic();
   await testHttpSocket();
   await testStrictSupabaseMode();
+  await testLiveGpsLocationUpdates();
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
