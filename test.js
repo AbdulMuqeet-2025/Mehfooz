@@ -241,7 +241,8 @@ async function testHttpSocket() {
     const script = await socketCall(port, 'GET', '/app.js');
     assert.equal(script.status, 200);
     assert.match(script.body, /renderProviderSelector/);
-    assert.match(script.body, /<svg viewBox="0 0 36 52"/);
+    assert.match(script.body, /<svg viewBox="0 0 48 64"/);
+    assert.match(script.body, /tile\.openstreetmap\.org/);
     assert.match(script.body, /DEMO · SIMULATED/);
     assert.match(script.body, /function ambulancePopup/);
     assert.match(script.body, /filterFleet/);
