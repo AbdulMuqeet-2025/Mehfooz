@@ -6,7 +6,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "test": "node test.js",
-    "check": "node --check server.js && node --check supabase/adapter.js && node --check dispatch.js && node --check app.js && node --check dashboard-model.js && node --check test.js"
+    "check": "node --check server.js && node --check api/index.js && node --check supabase/adapter.js && node --check dispatch.js && node --check public/app.js && node --check public/dashboard-model.js && node --check test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0"

@@ -4,7 +4,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const dispatch = require('./dispatch');
-const dashboard = require('./dashboard-model');
+const dashboard = require('./public/dashboard-model');
 const { createHandler, seed, loadLocalEnv } = require('./server');
 
 function fixture() {
@@ -351,10 +351,33 @@ async function testHttpSocket() {
   }
 }
 
+async function testStrictSupabaseMode() {
+  const apiEntry = require('./api/index');
+  assert.equal(typeof apiEntry, 'function');
+  const strictServer = http.createServer(createHandler(undefined, { supabase: false, requireSupabase: true }));
+  try {
+    await new Promise((resolve, reject) => {
+      strictServer.once('error', reject);
+      strictServer.listen(0, '127.0.0.1', resolve);
+    });
+    const port = strictServer.address().port;
+    const health = await socketCall(port, 'GET', '/api/health');
+    assert.equal(health.status, 500);
+    assert.match(health.body.error, /Supabase is not configured/);
+    const data = await socketCall(port, 'GET', '/api/data');
+    assert.equal(data.status, 500);
+    assert.match(data.body.error, /Supabase is not configured/);
+    console.log('PASS: Vercel serverless entrypoint and strict Supabase requirement');
+  } finally {
+    await new Promise(resolve => strictServer.close(resolve));
+  }
+}
+
 (async () => {
   testLocalEnvironmentLoading();
   await testDispatchLogic();
   await testHttpSocket();
+  await testStrictSupabaseMode();
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

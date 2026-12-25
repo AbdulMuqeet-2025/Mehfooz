@@ -5,3 +5,6 @@ data.json
 .env.*.local
 !.env.example
 .vercel/
+
+.vercel
+.env*
